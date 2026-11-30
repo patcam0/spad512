@@ -38,7 +38,7 @@ classdef spad_cam < handle
         pixel_base = 0;                 % Sparse pixel IDs are zero-based
 
         latest_intensity = [];          % Storing the latest batch of data, loaded and summed into one image
-        im_mask = [];                   % Image selection: 1 = selected. [] applies no image selection.
+        im_mask = [];                   % Selection in 512-by-512 sensor coordinates. [] disables it.
     end
 
     properties (Dependent, SetAccess = private)
@@ -490,9 +490,11 @@ classdef spad_cam < handle
             %   column vector of MATLAB linear indices: pixelIdx = find(mask).
             %
             %   Omit I to use obj.latest_intensity. The image must match obj.im_size.
-            %   The drawn selection is stored in obj.im_mask without changing
-            %   obj.hot_pixels. Outputs exclude hot pixels: mask = obj.keep_mask,
-            %   and pixelIdx = find(mask), in MATLAB linear image order.
+            %   The drawn selection is stored in obj.im_mask in full sensor
+            %   coordinates, with pixels outside the current image unselected.
+            %   Changing image_width crops this stored selection without losing it.
+            %   Outputs match the current image size and exclude hot pixels:
+            %   mask = obj.keep_mask and pixelIdx = find(mask).
             %
             %   Controls:
             %     Mode          Toggle between adding and subtracting regions.
@@ -605,7 +607,10 @@ classdef spad_cam < handle
             fig.Visible = 'on';
             % ROI confirmation can resume uiwait; only closing the editor ends editing.
             waitfor(fig);
-            obj.im_mask = mask;
+            sensorMask = false(512, 512);
+            firstRow = floor((512 - nRows) / 2) + 1;
+            sensorMask(firstRow:firstRow + nRows - 1, :) = mask;
+            obj.im_mask = sensorMask;
             mask = obj.keep_mask;
             pixelIdx = find(mask);
 
@@ -764,10 +769,23 @@ classdef spad_cam < handle
             im_size = obj.im_size;
             value = reshape(obj.hot_pixels_lin, im_size(2), im_size(1)).';
             if ~isempty(obj.im_mask)
-                if ~isequal(size(obj.im_mask), im_size)
-                    error('im_mask must have size obj.im_size; redefine it for this image width.');
+                selection = logical(obj.im_mask);
+                if ~ismatrix(selection) || size(selection, 2) ~= 512 || size(selection, 1) > 512
+                    error('im_mask must have 512 columns and at most 512 rows.');
                 end
-                value = value & logical(obj.im_mask);
+
+                % Also accept masks drawn with the previous class version:
+                % place a smaller mask at the sensor centre, leaving new pixels false.
+                if size(selection, 1) < 512
+                    sensorMask = false(512, 512);
+                    firstRow = floor((512 - size(selection, 1)) / 2) + 1;
+                    sensorMask(firstRow:firstRow + size(selection, 1) - 1, :) = selection;
+                    selection = sensorMask;
+                end
+
+                % Use the same centred crop as the hot-pixel calibration.
+                firstRow = floor((512 - im_size(1)) / 2) + 1;
+                value = value & selection(firstRow:firstRow + im_size(1) - 1, :);
             end
         end
 

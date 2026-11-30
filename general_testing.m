@@ -1,5 +1,5 @@
 %%
-% clear all
+clear all
 addpath(genpath('C:\Users\Lab\Dropbox\Patrick PhD\Code\MATLAB\Functions'))
 addpath(genpath('D:\Patrick\Code\Matlab\equipment'))
 addpath(genpath('C:\Users\Lab\Dropbox\Postdoc Naples\Code\Matlab\Superkick\superkick functions'))
@@ -26,7 +26,7 @@ cam.setSaveFolder(ram_disk_path);
 cam.clearDirectory;
 %% 1. Take a set of images 
 
-cam.image_width = 512; 
+cam.image_width = 128; 
 cam.imageAcquisition; 
 
 
