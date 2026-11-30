@@ -39,6 +39,15 @@ classdef spad_cam < handle
 
         latest_intensity = [];          % Storing the latest batch of data, loaded and summed into one image
         im_mask = [];                   % Selection in 512-by-512 sensor coordinates. [] disables it.
+
+        % Correlation options: one name/value pair per row. ROI comes from im_mask.
+        correlation_settings = {
+            'BinSize',             [1 1];
+            'BinMode',             'binary';
+            'FramesPerBlock',      100000;
+            'ComputeCorrelation',  true;
+            'SparseCorrelation',   true
+        };
     end
 
     properties (Dependent, SetAccess = private)
@@ -427,44 +436,13 @@ classdef spad_cam < handle
                 keepVec = obj.hot_pixels_lin;
             end
 
-            filename = char(filename);
             im_size = obj.im_size;
-
             nPix = prod(im_size);
-            fid = fopen(filename, 'rb', 'ieee-le');
-            if fid < 0
-                error('Could not open file: %s', filename);
-            end
-
-            cleanupObj = onCleanup(@() fclose(fid)); %#ok<NASGU>
-
-            vals = fread(fid, Inf, '*uint32');
-
-            if isempty(vals)
-                nFrames = 0;
+            [idx, frameNums, nFrames] = read_sparse_hits(filename, im_size);
+            if nFrames == 0
                 frames = false(im_size(1), im_size(2), 0);
                 obj.latest_intensity = zeros(im_size);
-                return;
-            end
-
-            isMarker = vals == uint32(nPix);
-
-            % Skip the count word preceding the pixels of each sensor half.
-            firstHeader = [1; find(isMarker(1:end-1)) + 1];
-            secondHeader = firstHeader + double(vals(firstHeader)) + 1;
-            isHit = ~isMarker;
-            isHit([firstHeader; secondHeader]) = false;
-
-            frameNumsAll = cumsum(double(isMarker)) + 1;
-            frameNums = frameNumsAll(isHit);
-            nFrames = nnz(isMarker) + double(~isMarker(end));
-
-            idx = double(vals(isHit)) + 1;
-            bad = idx < 1 | idx > nPix;
-
-            if any(bad)
-                error(['Sparse file contains pixel IDs outside the valid image range.\n' ...
-                    'File: %s'], filename);
+                return
             end
 
             if ~all(keepVec)
@@ -724,6 +702,62 @@ classdef spad_cam < handle
 
         %% Correlation measurements
 
+        function [I, R, nFrames, info] = read_sparse_intensity_correlation(obj, filename, use_image_mask)
+            %READ_SPARSE_INTENSITY_CORRELATION Sum intensity and same-frame correlations.
+            %   [I,R,nFrames,info] = obj.read_sparse_intensity_correlation(filename)
+            %   uses obj.correlation_settings and the combined keep_mask.
+            %   Pass false as the second argument to use only the sensor calibration.
+            %
+            %   I is cropped to the kept pixels' bounding box, then binned.
+            %   Masked pixels, including holes in a polygon, are rejected before
+            %   binning. Partial bins at the edges are retained.
+            %   R uses MATLAB linear indices into I: R += x*x.' for each frame x.
+            %   Correlations are unnormalized and include the diagonal.
+            %   Binary binning counts occupied bins; sum binning counts hit records.
+            %   nFrames includes empty frames and frames with no retained pixels.
+            %
+            %   correlation_settings is a two-column cell array. Defaults:
+            %     BinSize             [1 1] (a scalar also works)
+            %     BinMode             'binary' or 'sum'
+            %     FramesPerBlock      100000
+            %     ComputeCorrelation  true (false returns R=[])
+            %     SparseCorrelation   true (false returns a full double R)
+            %   Omitted settings use these defaults. ROI is defined by im_mask;
+            %   there is no separate rectangular ROI option.
+            %   A full double R requires 8*numel(I)^2 bytes.
+            %
+            %   info contains ROI=[rowFirst rowLast colFirst colLast] in the
+            %   current image, BinSize, ImageSize, BinMode, and NumberOfBins.
+            %   With no kept pixels, I and R are 0-by-0 and info.ROI is empty.
+            %
+            %   This method returns local results and does not update
+            %   latest_intensity, whose native image size is used by the mask editor.
+            %   It neither controls acquisition nor deletes files. The file is
+            %   read into memory, but frame matrices are sparse and processed in blocks.
+
+            if nargin < 2 || isempty(filename)
+                filename = fullfile(obj.save_path, 'data', 'intensity_images', ...
+                    'acq00000', 'RAW00000.bin');
+            end
+            if nargin < 3 || isempty(use_image_mask)
+                use_image_mask = true;
+            end
+            validateattributes(use_image_mask, {'logical', 'numeric'}, ...
+                {'scalar', 'binary'}, mfilename, 'use_image_mask');
+
+            % Snapshot only numeric data/settings; the processing functions do
+            % not receive the camera handle or TCP connection.
+            im_size = obj.im_size;
+            settings = obj.correlation_settings;
+            if use_image_mask
+                keepMask = obj.keep_mask;
+            else
+                keepMask = reshape(obj.hot_pixels_lin, im_size(2), im_size(1)).';
+            end
+            [I, R, nFrames, info] = process_sparse_correlation_file( ...
+                filename, im_size, keepMask, settings);
+        end
+
         %%
 
         %% Auto-updating of useful internal parameters
@@ -795,4 +829,166 @@ classdef spad_cam < handle
         end
 
     end
+end
+
+
+function [idx, frameNums, nFrames] = read_sparse_hits(filename, im_size)
+% Shared file decoder. Each frame has a count word for each sensor half.
+    filename = char(filename);
+    fileInfo = dir(filename);
+    if isempty(fileInfo)
+        error('spad_cam:FileNotFound', 'File not found: %s', filename);
+    end
+    if mod(fileInfo.bytes, 4) ~= 0
+        error('spad_cam:IncompleteValue', 'File size is not a whole number of uint32 values: %s', filename);
+    end
+    fid = fopen(filename, 'rb', 'ieee-le');
+    if fid < 0
+        error('spad_cam:OpenFailed', 'Could not open file: %s', filename);
+    end
+    closeFile = onCleanup(@() fclose(fid)); %#ok<NASGU>
+    % Read the known length: reading Inf can report normal EOF through ferror.
+    nValues = fileInfo.bytes / 4;
+    [values, nRead] = fread(fid, nValues, '*uint32');
+    if nRead ~= nValues
+        error('spad_cam:ReadFailed', ...
+            'Could not read complete file: %s (expected %d uint32 values, read %d).', ...
+            filename, nValues, nRead);
+    end
+    if isempty(values)
+        idx = zeros(0, 1);
+        frameNums = zeros(0, 1);
+        nFrames = 0;
+        return
+    end
+
+    nPix = prod(im_size);
+    isMarker = values == uint32(nPix);
+    separators = find(isMarker);
+    firstHeader = [1; separators(separators < numel(values)) + 1];
+    frameStop = separators - 1;
+    if ~isMarker(end)
+        frameStop(end + 1, 1) = numel(values);
+    end
+    nFrames = numel(firstHeader);
+    secondHeader = firstHeader + double(values(firstHeader)) + 1;
+    if any(secondHeader > frameStop) || ...
+            any(secondHeader + double(values(secondHeader)) ~= frameStop)
+        error('spad_cam:InvalidFrame', 'Incomplete frame or invalid sensor-half counts: %s', filename);
+    end
+
+    isHit = ~isMarker;
+    isHit([firstHeader; secondHeader]) = false;
+    allFrames = cumsum(double(isMarker)) + 1;
+    frameNums = allFrames(isHit);
+    idx = double(values(isHit)) + 1;
+    if any(idx < 1 | idx > nPix)
+        error('spad_cam:InvalidPixelID', 'Sparse pixel IDs are outside the image range: %s', filename);
+    end
+end
+
+
+function [I, R, nFrames, info] = process_sparse_correlation_file(filename, im_size, keepMask, settingsCell)
+% File processing uses only value inputs, independently of camera control.
+    if ~iscell(settingsCell) || ~ismatrix(settingsCell) || ...
+            (~isempty(settingsCell) && size(settingsCell, 2) ~= 2)
+        error('spad_cam:InvalidCorrelationSettings', ...
+            'correlation_settings must be a two-column cell array of names and values.');
+    end
+    parser = inputParser;
+    parser.FunctionName = 'read_sparse_intensity_correlation';
+    parser.PartialMatching = false;
+    addParameter(parser, 'BinSize', [1 1]);
+    addParameter(parser, 'BinMode', 'binary');
+    addParameter(parser, 'FramesPerBlock', 100000);
+    addParameter(parser, 'ComputeCorrelation', true);
+    addParameter(parser, 'SparseCorrelation', true);
+    nameValues = settingsCell.';
+    parse(parser, nameValues{:});
+    settings = parser.Results;
+
+    validateattributes(settings.BinSize, {'numeric'}, ...
+        {'real', 'finite', 'integer', 'positive', 'vector'});
+    binSize = double(settings.BinSize(:).');
+    if isscalar(binSize)
+        binSize = [binSize binSize];
+    elseif numel(binSize) ~= 2
+        error('spad_cam:InvalidBinSize', 'BinSize must be a scalar or [binRows binColumns].');
+    end
+    settings.BinMode = validatestring(settings.BinMode, {'binary', 'sum'});
+    validateattributes(settings.FramesPerBlock, {'numeric'}, ...
+        {'real', 'finite', 'integer', 'positive', 'scalar'});
+    settings.FramesPerBlock = double(settings.FramesPerBlock);
+    validateattributes(settings.ComputeCorrelation, {'logical', 'numeric'}, {'scalar', 'binary'});
+    validateattributes(settings.SparseCorrelation, {'logical', 'numeric'}, {'scalar', 'binary'});
+
+    % One lookup combines the exact mask with rectangular cropping and binning.
+    selectedRows = find(any(keepMask, 2));
+    selectedCols = find(any(keepMask, 1));
+    pixelToBin = zeros(im_size);
+    if isempty(selectedRows)
+        roi = [];
+        imageSize = [0 0];
+    else
+        roi = [selectedRows(1), selectedRows(end), selectedCols(1), selectedCols(end)];
+        rows = roi(1):roi(2);
+        cols = roi(3):roi(4);
+        imageSize = ceil([numel(rows), numel(cols)] ./ binSize);
+        binRow = floor((0:numel(rows)-1).' / binSize(1));
+        binCol = floor((0:numel(cols)-1) / binSize(2));
+        pixelToBin(rows, cols) = 1 + binRow + imageSize(1) * binCol;
+        pixelToBin(~keepMask) = 0;
+    end
+    pixelToBin = reshape(pixelToBin.', [], 1);
+    nBins = prod(imageSize);
+
+    [pixelIdx, frameNums, nFrames] = read_sparse_hits(filename, im_size);
+    binIdx = pixelToBin(pixelIdx);
+    keep = binIdx > 0;
+    binIdx = binIdx(keep);
+    frameNums = frameNums(keep);
+    clear pixelIdx pixelToBin keep
+
+    I = zeros(imageSize);
+    if ~settings.ComputeCorrelation
+        R = [];
+    elseif settings.SparseCorrelation
+        R = sparse(nBins, nBins);
+    else
+        R = zeros(nBins, nBins);
+    end
+    info = struct('ROI', roi, 'BinSize', binSize, 'ImageSize', imageSize, ...
+        'BinMode', settings.BinMode, 'NumberOfBins', nBins);
+    if isempty(binIdx)
+        return
+    end
+
+    % Locate occupied frame blocks once; empty/excluded frames still count in nFrames.
+    blockNumber = floor((frameNums - 1) / settings.FramesPerBlock);
+    blockStart = [1; find(diff(blockNumber)) + 1];
+    blockStop = [blockStart(2:end) - 1; numel(binIdx)];
+    frameOffset = blockNumber(blockStart) * settings.FramesPerBlock;
+    clear blockNumber
+
+    intensity = zeros(nBins, 1);
+    for block = 1:numel(blockStart)
+        hits = blockStart(block):blockStop(block);
+        localFrame = frameNums(hits) - frameOffset(block);
+        nColumns = min(settings.FramesPerBlock, nFrames - frameOffset(block));
+        X = sparse(binIdx(hits), localFrame, 1, nBins, nColumns);
+        if strcmp(settings.BinMode, 'binary')
+            X = spones(X);
+        end
+
+        intensity = intensity + full(sum(X, 2));
+        if settings.ComputeCorrelation
+            correlations = X * X.';
+            if settings.SparseCorrelation
+                R = R + correlations;
+            else
+                R = R + full(correlations);
+            end
+        end
+    end
+    I = reshape(intensity, imageSize);
 end
